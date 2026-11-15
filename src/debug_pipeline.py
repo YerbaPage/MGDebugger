@@ -3,7 +3,7 @@ from loguru import logger
 import json
 import traceback
 from tqdm import tqdm
-from utils import evaluate_simple, parse_transcoder_problem_content
+from utils import evaluate, evaluate_simple, parse_transcoder_problem_content
 from testcase_utils import get_parameter_names, parse_tests
 from mg_debugger import mg_debug
 from config import MAX_OUTER_RETRY, CONTINUOUS_RETRY
@@ -70,29 +70,38 @@ def debug_dataset(input_seeds: str, max_examples: int = None, output_folder: str
             problem['fixed_codes'] = []  # Initialize list to store fixed codes for each retry
             problem['mg_debug_retries'] = 0  # Initialize retry counter
 
+            if not gold_tests:
+                raise ValueError("No public test cases were extracted; cannot select a candidate.")
+
             for outer_retry in range(MAX_OUTER_RETRY):
                 fixed_code = mg_debug(buggy_code, gold_tests)
                 problem['fixed_codes'].append(fixed_code)
                 problem['mg_debug_retries'] += 1
 
-                all_passed = evaluate_simple(fixed_code, entry_point, problem["test"])
-                if all_passed:
-                    fixed_problems += 1
-                    problem['debugged'] = True
-                    logger.info(f"Successfully fixed problem: {problem['task_id']} on retry {outer_retry + 1}")
+                # Only public tests control stopping and candidate selection.
+                all_public_passed = all(
+                    evaluate(fixed_code, entry_point, test_case)[0]
+                    for test_case in gold_tests
+                )
+                if all_public_passed:
+                    logger.info(f"All public test cases passed for problem: {problem['task_id']} on retry {outer_retry + 1}")
                     break
                 else:
-                    logger.info(f"Failed to fix problem: {problem['task_id']} on retry {outer_retry + 1}")
+                    logger.info(f"Failed public test cases for problem: {problem['task_id']} on retry {outer_retry + 1}")
                     if outer_retry < MAX_OUTER_RETRY - 1:
                         if CONTINUOUS_RETRY:
-                            buggy_code = fixed_code  # Use the last fixed code as the new buggy code for the next retry
+                            buggy_code = fixed_code  # Use the last fixed code for the next retry
                         else:
-                            # Use the original buggy code for the next retry
                             buggy_code = problem["solution"]
 
-            if not all_passed:
-                problem['debugged'] = False
-                logger.info(f"Failed to fix problem: {problem['task_id']} after {MAX_OUTER_RETRY} retries")
+            # Evaluate the selected candidate once; private results never trigger retries.
+            all_private_passed = evaluate_simple(fixed_code, entry_point, problem["test"])
+            problem['debugged'] = all_private_passed
+            if all_private_passed:
+                fixed_problems += 1
+                logger.info(f"Selected candidate passed private tests for problem: {problem['task_id']}")
+            else:
+                logger.info(f"Selected candidate failed private tests for problem: {problem['task_id']}")
 
         except Exception as e:
             logger.error(f"Error occurred while processing problem: {problem['task_id']}")
